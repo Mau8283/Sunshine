@@ -929,10 +929,10 @@ namespace rtsp_stream {
     // Tell the client about our supported features
     auto feature_flags = (uint32_t) platf::get_capabilities();
     if (host_cursor::tracker::supported()) {
-      feature_flags     if (video::encoder_supports_bitrate_change()) {
-      feature_flags |= adaptive_bitrate_protocol::feature_flag;
+      feature_flags |= host_cursor_protocol::feature_flag;
     }
-|= host_cursor_protocol::feature_flag;
+    if (video::encoder_supports_bitrate_change()) {
+      feature_flags |= adaptive_bitrate_protocol::feature_flag;
     }
     ss << "a=x-ss-general.featureFlags:" << feature_flags << std::endl;
 

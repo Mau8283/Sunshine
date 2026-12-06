@@ -727,6 +727,7 @@ namespace video {
   struct sync_session_t {
     sync_session_ctx_t *ctx;  ///< Shared capture/encode synchronization context.
     std::unique_ptr<encode_session_t> session;  ///< Active encoder session used by the capture thread.
+    int applied_kbps = 0;  ///< Last client bitrate request applied to this encoder session (adaptive bitrate).
   };
 
   /**
@@ -2562,6 +2563,7 @@ namespace video {
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
     auto bitrate_events = mail->event<int>(mail::bitrate);
     int encoder_kbps = 0;
+    int applied_kbps = 0;
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2583,8 +2585,11 @@ namespace video {
         }
       }
 
+      // The request stays in the event (view, not pop): an encoder session created later, after a
+      // display reset, starts at the negotiated bitrate and has to apply the latest request again
       if (bitrate_events->peek()) {
-        if (auto kbps = bitrate_events->try_pop()) {
+        if (auto kbps = bitrate_events->view(0ms); kbps && *kbps != applied_kbps) {
+          applied_kbps = *kbps;
           apply_bitrate_request(*session, *kbps, config.bitrate, encoder_kbps);
         }
       }
@@ -2906,7 +2911,8 @@ namespace video {
           }
 
           if (ctx->bitrate_events->peek()) {
-            if (auto kbps = ctx->bitrate_events->try_pop()) {
+            if (auto kbps = ctx->bitrate_events->view(0ms); kbps && *kbps != pos->applied_kbps) {
+              pos->applied_kbps = *kbps;
               apply_bitrate_request(*pos->session, *kbps, ctx->config.bitrate, ctx->encoder_kbps);
             }
           }

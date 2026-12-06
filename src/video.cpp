@@ -528,6 +528,63 @@ namespace video {
       request_idr_frame();
     }
 
+    /**
+     * @brief Whether the bitrate can be changed by editing the codec context between frames.
+     *
+     * FFmpeg has no general API for this. The libx264 wrapper compares the context with what the
+     * encoder was configured with on every frame and reconfigures it in place when they differ.
+     * The NVENC wrapper does too, but resets the encoder and forces an IDR frame to do it, and the
+     * QuickSync one drains and resets it; AMF, VAAPI, Vulkan, VideoToolbox, MediaFoundation,
+     * libx265 and SVT-AV1 ignore the change. All of those report it as unsupported.
+     *
+     * @return True for libx264.
+     */
+    bool can_change_bitrate() const override {
+      return avcodec_ctx && avcodec_ctx->codec && std::string_view {avcodec_ctx->codec->name} == "libx264"sv;
+    }
+
+    /**
+     * @brief Change the bitrate by editing the codec context between frames.
+     *
+     * @param kbps New target bitrate in kilobits per second.
+     * @return True when the encoder will pick up the change.
+     */
+    bool set_bitrate(int kbps) override {
+      if (!can_change_bitrate() || kbps <= 0) {
+        return false;
+      }
+
+      auto &ctx = *avcodec_ctx;
+      const int64_t bitrate = int64_t(kbps) * 1000;
+      const int64_t previous = ctx.rc_max_rate > 0 ? ctx.rc_max_rate : ctx.bit_rate;
+      if (previous <= 0 || previous == bitrate) {
+        return previous == bitrate;
+      }
+
+      // Keep every rate-control field in the same proportion it was opened with: the
+      // one-off difference between bit_rate and rc_max_rate that forces VBR, and the VBV
+      // size in frames
+      const int64_t vbr_offset = ctx.rc_max_rate - ctx.bit_rate;
+      ctx.rc_max_rate = bitrate;
+      ctx.bit_rate = bitrate - vbr_offset;
+      if (ctx.rc_min_rate > 0) {
+        ctx.rc_min_rate = bitrate;
+      }
+      if (ctx.rc_buffer_size > 0) {
+        ctx.rc_buffer_size = static_cast<int>(int64_t(ctx.rc_buffer_size) * bitrate / previous);
+      }
+      return true;
+    }
+
+    /**
+     * @brief The bitrate of the codec context.
+     *
+     * @return Kilobits per second.
+     */
+    int bitrate_kbps() const override {
+      return avcodec_ctx ? static_cast<int>((avcodec_ctx->rc_max_rate > 0 ? avcodec_ctx->rc_max_rate : avcodec_ctx->bit_rate) / 1000) : 0;
+    }
+
     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
 
@@ -598,6 +655,34 @@ namespace video {
     }
 
     /**
+     * @brief Change the bitrate of the NVENC encoder.
+     *
+     * @param kbps New target bitrate in kilobits per second.
+     * @return True when the encoder applied it.
+     */
+    bool set_bitrate(int kbps) override {
+      return device && device->nvenc && kbps > 0 && device->nvenc->set_bitrate(static_cast<std::uint32_t>(kbps));
+    }
+
+    /**
+     * @brief Whether the NVENC encoder can change its bitrate.
+     *
+     * @return True when the GPU supports it.
+     */
+    bool can_change_bitrate() const override {
+      return device && device->nvenc && device->nvenc->can_change_bitrate();
+    }
+
+    /**
+     * @brief The bitrate the NVENC encoder runs at.
+     *
+     * @return Kilobits per second, or 0 without an NVENC encoder.
+     */
+    int bitrate_kbps() const override {
+      return device && device->nvenc ? static_cast<int>(device->nvenc->bitrate_kbps()) : 0;
+    }
+
+    /**
      * @brief Submit the next frame to NVENC and return the encoded payload.
      *
      * @param frame_index Monotonic frame index assigned by the video pipeline.
@@ -632,6 +717,8 @@ namespace video {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     int frame_nr;  ///< Next capture-frame number assigned to encoded packets.
     void *channel_data;  ///< Platform-specific channel data forwarded to packet senders.
+    safe::mail_raw_t::event_t<int> bitrate_events;  ///< Event carrying the bitrate the client asks for (adaptive bitrate).
+    int encoder_kbps = 0;  ///< Bitrate the encoder was opened with, once known.
   };
 
   /**
@@ -2385,6 +2472,40 @@ namespace video {
   }
 
   /**
+   * @brief Apply the bitrate a client asked for during the session (adaptive bitrate).
+   *
+   * The client asks in the same terms as the bitrate it negotiated; the encoder was opened at a
+   * bitrate derived from that one, so the request is scaled by the same ratio. The request never
+   * goes above the negotiated bitrate, nor below 500 kbps.
+   *
+   * @param session Running encode session.
+   * @param requested_kbps Bitrate the client asked for, in kbps.
+   * @param client_kbps Bitrate the client negotiated at the start of the session, in kbps.
+   * @param encoder_kbps Bitrate the encoder was opened with (0 until known; filled on first use).
+   */
+  void apply_bitrate_request(encode_session_t &session, int requested_kbps, int client_kbps, int &encoder_kbps) {
+    if (!session.can_change_bitrate()) {
+      BOOST_LOG(debug) << "Adaptive bitrate: this encoder can't change its bitrate during the session"sv;
+      return;
+    }
+    if (config::video.max_bitrate > 0) {
+      client_kbps = std::min(client_kbps, config::video.max_bitrate);
+    }
+    if (encoder_kbps <= 0) {
+      encoder_kbps = session.bitrate_kbps();
+    }
+    if (encoder_kbps <= 0 || client_kbps <= 0) {
+      return;
+    }
+
+    const int requested = std::clamp(requested_kbps, std::min(500, client_kbps), client_kbps);
+    const int target = static_cast<int>(static_cast<int64_t>(encoder_kbps) * requested / client_kbps);
+    if (session.set_bitrate(std::max(target, 1))) {
+      BOOST_LOG(info) << "Adaptive bitrate: client asked for "sv << requested << " kbps, encoder now at "sv << target << " kbps"sv;
+    }
+  }
+
+  /**
    * @brief Run one encode loop for a display capture stream.
    *
    * @param frame_nr Frame counter updated as frames are encoded.
@@ -2439,6 +2560,8 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto bitrate_events = mail->event<int>(mail::bitrate);
+    int encoder_kbps = 0;
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2457,6 +2580,12 @@ namespace video {
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           session->invalidate_ref_frames(frames->first, frames->second);
+        }
+      }
+
+      if (bitrate_events->peek()) {
+        if (auto kbps = bitrate_events->try_pop()) {
+          apply_bitrate_request(*session, *kbps, config.bitrate, encoder_kbps);
         }
       }
 
@@ -2776,6 +2905,12 @@ namespace video {
             continue;
           }
 
+          if (ctx->bitrate_events->peek()) {
+            if (auto kbps = ctx->bitrate_events->try_pop()) {
+              apply_bitrate_request(*pos->session, *kbps, ctx->config.bitrate, ctx->encoder_kbps);
+            }
+          }
+
           if (ctx->idr_events->peek()) {
             pos->session->request_idr_frame();
             ctx->idr_events->pop();
@@ -2988,6 +3123,7 @@ namespace video {
         config,
         1,
         channel_data,
+        mail->event<int>(mail::bitrate),
       });
 
       // Wait for join signal
@@ -3261,6 +3397,10 @@ namespace video {
 
     fg.disable();
     return true;
+  }
+
+  bool encoder_supports_bitrate_change() {
+    return chosen_encoder && chosen_encoder->name == "nvenc"sv;
   }
 
   int probe_encoders() {

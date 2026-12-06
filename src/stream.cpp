@@ -26,6 +26,7 @@ extern "C" {
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
+#include "adaptive_bitrate_protocol.h"
 #include "host_cursor.h"
 #include "input.h"
 #include "logging.h"
@@ -535,6 +536,7 @@ namespace stream {
       std::uint64_t gcm_iv_counter;  ///< Counter incorporated into video AES-GCM initialization vectors.
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
+      safe::mail_raw_t::event_t<int> bitrate_events;  ///< Event carrying the bitrate the client asks for (adaptive bitrate).
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
@@ -1268,6 +1270,17 @@ namespace stream {
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+    });
+
+    // Adaptive bitrate: the client asks for a new bitrate; the encoder thread applies it between frames.
+    server->map(adaptive_bitrate_protocol::request_packet_type, [](session_t *session, const std::string_view &payload) {
+      const auto kbps = adaptive_bitrate_protocol::parse_request(payload);
+      if (!kbps || !video::encoder_supports_bitrate_change()) {
+        BOOST_LOG(debug) << "Adaptive bitrate: ignoring request ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      BOOST_LOG(debug) << "Adaptive bitrate: client asks for "sv << *kbps << " kbps"sv;
+      session->video.bitrate_events->raise(static_cast<int>(std::min<std::uint32_t>(*kbps, 1000000)));
     });
 
     // Client-side cursor: subscription, who draws the cursor, and shape resends.
@@ -2481,6 +2494,7 @@ namespace stream {
       };
 
       session->video.idr_events = mail->event<bool>(mail::idr);
+      session->video.bitrate_events = mail->event<int>(mail::bitrate);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;

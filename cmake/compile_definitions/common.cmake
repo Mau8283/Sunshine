@@ -175,6 +175,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/video.h"
         "${CMAKE_SOURCE_DIR}/src/video_colorspace.cpp"
         "${CMAKE_SOURCE_DIR}/src/video_colorspace.h"
+        "${CMAKE_SOURCE_DIR}/src/adaptive_bitrate_protocol.h"
         "${CMAKE_SOURCE_DIR}/src/host_cursor.cpp"
         "${CMAKE_SOURCE_DIR}/src/host_cursor.h"
         "${CMAKE_SOURCE_DIR}/src/host_cursor_bitmap.cpp"

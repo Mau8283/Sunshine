@@ -30,6 +30,7 @@ extern "C" {
 // local includes
 #include "config.h"
 #include "globals.h"
+#include "host_cursor.h"
 #include "input.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -865,6 +866,8 @@ namespace input {
       touch_port.logical_height,
     };
 
+    // Desktop position of the move, for the client-side cursor (exact at 100% display scaling).
+    host_cursor::tracker::note_absolute_injection(std::lround(tpcoords->first), std::lround(tpcoords->second));
     platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
   }
 

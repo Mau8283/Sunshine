@@ -45,6 +45,10 @@ namespace safe {
       } else {
         _status = status_t {std::forward<Args>(args)...};
       }
+      if constexpr (std::is_copy_assignable_v<status_t>) {
+        _latest = _status;
+        ++_generation;
+      }
 
       _cv.notify_all();
     }
@@ -201,9 +205,28 @@ namespace safe {
       return _continue;
     }
 
+    /**
+     * @brief Read the last raised value if it is newer than `generation`, without consuming it.
+     *
+     * Lets a second reader follow the value while another thread pops it.
+     *
+     * @param generation Generation the caller has seen; updated when a newer value is returned.
+     * @return Copy of the last raised value, or empty status when there is nothing newer.
+     */
+    status_t view_if_newer(std::uint64_t &generation) {
+      std::lock_guard lg {_lock};
+      if (!_latest || _generation == generation) {
+        return util::false_v<status_t>;
+      }
+      generation = _generation;
+      return _latest;
+    }
+
   private:
     bool _continue {true};
     status_t _status {util::false_v<status_t>};
+    status_t _latest {util::false_v<status_t>};
+    std::uint64_t _generation {0};
 
     std::condition_variable _cv;
     std::mutex _lock;

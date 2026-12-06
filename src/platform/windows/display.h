@@ -15,6 +15,7 @@
 #include <winrt/windows.graphics.capture.h>
 
 // local includes
+#include "cursor_tracker.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -586,6 +587,7 @@ namespace platf::dxgi {
   public:
     dup_t dup;  ///< Desktop Duplication capture session.
     bool has_frame {};  ///< Whether a frame is currently held by the duplication object.
+    std::shared_ptr<void> cursor_shape_source;  ///< Client-side cursor: prefer DXGI pointer shapes.
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};  ///< Last protected content warning time.
 
     /**
@@ -654,6 +656,7 @@ namespace platf::dxgi {
 
     duplication_t dup;  ///< Desktop Duplication session used to acquire frames.
     cursor_t cursor;  ///< Cursor.
+    std::optional<bool> last_cursor_blended;  ///< Whether the last frame produced has the pointer blended in.
   };
 
   /**
@@ -702,6 +705,7 @@ namespace platf::dxgi {
     texture2d_t old_surface_delayed_destruction;  ///< Old surface delayed destruction.
     std::chrono::steady_clock::time_point old_surface_timestamp;  ///< Old surface timestamp.
     std::variant<std::monostate, texture2d_t, std::shared_ptr<platf::img_t>> last_frame_variant;  ///< Last frame variant.
+    std::optional<bool> last_cursor_blended;  ///< Whether the last frame produced has the pointer blended in.
   };
 
   /**

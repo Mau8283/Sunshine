@@ -5,6 +5,7 @@
 // local includes
 #include "display.h"
 #include "misc.h"
+#include "src/host_cursor.h"
 #include "src/logging.h"
 
 namespace platf {
@@ -209,11 +210,19 @@ namespace platf::dxgi {
     HRESULT status;
     DXGI_OUTDUPL_FRAME_INFO frame_info;
 
+    // Whether frames show the pointer can change while neither the desktop nor the pointer
+    // does (Ctrl+Alt+Shift+N, or host compositing for the client-side cursor). Desktop
+    // Duplication then has no update to report, so rebuild the last frame from the staging
+    // texture without waiting for one, or it keeps the old cursor state until something moves.
+    const bool blend_changed = last_cursor_blended && *last_cursor_blended != (cursor_visible && cursor.visible);
+
     resource_t::pointer res_p {};
-    auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
+    auto capture_status = dup.next_frame(frame_info, blend_changed ? 0ms : timeout, &res_p);
     resource_t res {res_p};
 
-    if (capture_status != capture_e::ok) {
+    if (capture_status == capture_e::timeout) {
+      frame_info = {};
+    } else if (capture_status != capture_e::ok) {
       return capture_status;
     }
 
@@ -221,7 +230,7 @@ namespace platf::dxgi {
     const bool frame_update_flag = frame_info.AccumulatedFrames != 0 || frame_info.LastPresentTime.QuadPart != 0;
     const bool update_flag = mouse_update_flag || frame_update_flag;
 
-    if (!update_flag) {
+    if (!update_flag && !blend_changed) {
       return capture_e::timeout;
     }
 
@@ -229,6 +238,8 @@ namespace platf::dxgi {
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
       // Translate QueryPerformanceCounter() value to steady_clock time point
       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+    } else if (!update_flag) {
+      frame_timestamp = std::chrono::steady_clock::now();  // a rebuilt frame shows the desktop as of now
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {
@@ -243,6 +254,7 @@ namespace platf::dxgi {
 
         return capture_e::error;
       }
+      host_cursor::tracker::note_dxgi_pointer_shape(cursor.shape_info, img_data);
     }
 
     if (frame_info.LastMouseUpdateTime.QuadPart) {
@@ -344,6 +356,7 @@ namespace platf::dxgi {
     if (cursor_visible && cursor.visible) {
       blend_cursor(cursor, *img);
     }
+    last_cursor_blended = cursor_visible && cursor.visible;
 
     if (img) {
       img->frame_timestamp = frame_timestamp;

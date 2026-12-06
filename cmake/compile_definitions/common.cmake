@@ -47,6 +47,8 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
 endif()
 if(BUILD_WERROR)
     list(APPEND SUNSHINE_COMPILE_OPTIONS -Werror)
+    # Newer OpenSSL (4.1 in MSYS2) deprecates APIs this release still uses; keep them as warnings
+    list(APPEND SUNSHINE_COMPILE_OPTIONS -Wno-error=deprecated-declarations)
 endif()
 
 # setup assets directory
